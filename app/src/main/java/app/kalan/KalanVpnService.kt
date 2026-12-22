@@ -288,7 +288,7 @@ class KalanVpnService : VpnService() {
     }
 
     /** Verify actual HTTPS traffic through the newly-created TUN, using independent providers. */
-    private fun probeTunnel(): Boolean = TunnelVerifier.check()
+    private fun probeTunnel(): Boolean = TunnelVerifier.check(this)
 
     /**
      * Real operator-relative benchmark. Direct samples are bound to the physical underlay
@@ -501,7 +501,7 @@ class KalanVpnService : VpnService() {
         var attempt = 0
         var lastFailure = "هیچ پاسخ HTTPS دریافت نشد"
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
-            val result = TunnelVerifier.checkDetailed()
+            val result = TunnelVerifier.checkDetailed(this)
             if (result.success) {
                 // A singleton has no sing-box urltest group; count its measured HTTPS probe.
                 if (Engine.group.size == 1) {

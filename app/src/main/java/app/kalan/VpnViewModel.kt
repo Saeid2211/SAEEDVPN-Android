@@ -480,7 +480,7 @@ class VpnViewModel(app: Application) : AndroidViewModel(app) {
                 var working = false
                 while (android.os.SystemClock.elapsedRealtime() < deadline) {
                     ensureActive()
-                    if (TunnelVerifier.check()) { working = true; break }
+                    if (TunnelVerifier.check(getApplication())) { working = true; break }
                     delay(1200)
                 }
                 ensureActive()
