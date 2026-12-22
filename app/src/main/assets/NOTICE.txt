@@ -1,0 +1,12 @@
+SAEED VPN — Open-source notices
+
+This application is an independent project and is not affiliated with or endorsed by SagerNet or the WireGuard project.
+
+This app bundles or depends on:
+- sing-box / libbox 1.13.14 — GNU General Public License v3.0, together with any additional terms in the upstream distribution. See https://github.com/SagerNet/sing-box and the root COPYING / THIRD_PARTY_NOTICES.md.
+- WireGuard Android tunnel library — Apache License 2.0. See LICENSES/Apache-2.0.txt.
+- AndroidX, Jetpack Compose and Kotlin dependencies — see THIRD_PARTY_NOTICES.md and the dependency inventory published with each release.
+
+Corresponding source repository: https://github.com/Saeid2211/KalanBackend
+
+Privacy and risk notice: diagnostics and server selection operate locally on this device. The app downloads pool metadata from the HTTPS mirrors configured in backend.json, uses public connectivity-test endpoints, and connects to the selected VPN server. Free public servers are operated by third parties that SAEED VPN does not control. Operators may observe traffic metadata and may log or alter traffic; use end-to-end encryption and do not treat a free public VPN as a guarantee of privacy or anonymity.

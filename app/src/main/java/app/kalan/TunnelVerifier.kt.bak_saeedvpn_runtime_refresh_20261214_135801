@@ -1,0 +1,38 @@
+package app.kalan
+
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** Small real-world data-plane check. A running TUN alone is never reported as a working VPN. */
+object TunnelVerifier {
+    private val endpoints = listOf(
+        "https://cp.cloudflare.com/generate_204" to 204,
+        "https://www.google.com/generate_204" to 204,
+        "https://www.msftconnecttest.com/connecttest.txt" to 200
+    )
+
+    fun check(timeoutMs: Int = 2500): Boolean {
+        for ((address, expected) in endpoints) {
+            var c: HttpURLConnection? = null
+            try {
+                c = URL(address).openConnection() as HttpURLConnection
+                c.connectTimeout = timeoutMs
+                c.readTimeout = timeoutMs
+                c.instanceFollowRedirects = false
+                c.setRequestProperty("Cache-Control", "no-cache")
+                c.setRequestProperty("User-Agent", "SaeedVPN/1.0")
+                val code = c.responseCode
+                if (expected == 204 && code == 204) return true
+                if (expected == 200 && code == 200) {
+                    val body = c.inputStream.bufferedReader().use { it.readText().take(128) }
+                    if (body.contains("Microsoft Connect Test", ignoreCase = true)) return true
+                }
+            } catch (_: Exception) {
+                // Continue: a provider may be filtered independently of the others.
+            } finally {
+                try { c?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+        return false
+    }
+}

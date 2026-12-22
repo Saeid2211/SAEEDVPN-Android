@@ -1,0 +1,291 @@
+===== SYSTEM =====
+Mon Dec 14 00:16:20 +0330 2026
+/storage/emulated/0/Saeid Vpn/SaeedVPN/SaeedVPN
+Linux localhost 6.12.30-android16-5-g6e872b4863d6-ab13847919-4k #1 SMP PREEMPT Tue Jul 29 02:56:16 UTC 2025 aarch64 Android
+openjdk version "21.0.10" 2026-01-20
+OpenJDK Runtime Environment (build 21.0.10)
+OpenJDK 64-Bit Server VM (build 21.0.10, mixed mode)
+
+===== PROJECT FILES =====
+./.cg/gradle-sync/project.pb
+./.cg/gradle-sync/sync.lock
+./.cg/gradle-sync/sync.pb
+./.github/workflows/ci.yml
+./.github/workflows/kalan-backend.yml
+./.github/workflows/release.yml
+./.gitignore
+./COPYING
+./LICENSE
+./LICENSES/Apache-2.0.txt
+./README.md
+./RELEASE_STATUS.md
+./THIRD_PARTY_NOTICES.md
+./app/build.gradle.kts
+./app/build.gradle.kts.bak_compilerOptions_20261213_211358
+./app/build.gradle.kts.bak_cotg_toolchain_20261213_234121
+./app/libs/libbox.aar
+./app/proguard-rules.pro
+./app/src/main/AndroidManifest.xml
+./app/src/main/assets/NOTICE.txt
+./app/src/main/assets/backend.json
+./app/src/main/assets/repos.json
+./app/src/main/assets/servers.json
+./backend/.gitignore
+./backend/Dockerfile
+./backend/README.md
+./backend/config.actions.json
+./backend/config.example.json
+./backend/deploy/Caddyfile
+./backend/deploy/kalan.service
+./backend/kalan/__init__.py
+./backend/kalan/__main__.py
+./backend/kalan/checker.py
+./backend/kalan/collector.py
+./backend/kalan/config.py
+./backend/kalan/db.py
+./backend/kalan/links.py
+./backend/kalan/peers.py
+./backend/kalan/publish.py
+./backend/kalan/scoring.py
+./backend/kalan/server.py
+./backend/kalan/signing.py
+./backend/kalan/verifycmd.py
+./backend/kalan/worker.py
+./backend/requirements.txt
+./backend/tests/__init__.py
+./backend/tests/test_all.py
+./build.gradle.kts
+./build.gradle.kts.bak_cotg_toolchain_20261213_234121
+./docs/FEATURES.md
+./docs/GITHUB_ACTIONS.md
+./gradle.properties
+./gradle.properties.bak_androidide_aapt2_20261214_000604
+./gradle/wrapper/gradle-wrapper.jar
+./gradle/wrapper/gradle-wrapper.properties
+./gradle/wrapper/gradle-wrapper.properties.bak_cotg_toolchain_20261213_234121
+./gradle/wrapper/gradle-wrapper.properties.bak_saeedvpn_review_20261213_233237
+./gradlew
+./gradlew.bat
+./project-report.txt
+./saeedvpn-icon.png
+./settings.gradle.kts
+./tools/configure_app.py
+./tools/preflight_release.py
+./tools/status_page.py
+
+===== SETTINGS.GRADLE =====
+cat: settings.gradle: No such file or directory
+// Aliyun mirrors help where dl.google.com / Maven Central are blocked; they are skipped on CI (GitHub sets CI=true).
+pluginManagement {
+    repositories {
+        if (System.getenv("CI") == null) {
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+            maven { url = uri("https://maven.aliyun.com/repository/public") }
+        }
+        google(); mavenCentral(); gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        if (System.getenv("CI") == null) {
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/public") }
+        }
+        google(); mavenCentral()
+    }
+}
+rootProject.name = "SaeedVPN"
+include(":app")
+
+===== ROOT BUILD.GRADLE =====
+cat: build.gradle: No such file or directory
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        // Code On The Go / AGP 9.3.1 uses the Kotlin 2.3.21 compiler supplied here.
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.21")
+    }
+}
+
+plugins {
+    id("com.android.application") version "9.3.1" apply false
+    id("com.android.library") version "9.3.1" apply false
+    // Compose still needs its compiler plugin; AGP 9 supplies Android Kotlin support itself.
+    id("org.jetbrains.kotlin.plugin.compose") version "2.3.21" apply false
+}
+
+===== APP BUILD.GRADLE =====
+cat: app/build.gradle: No such file or directory
+plugins { id("com.android.application"); id("org.jetbrains.kotlin.plugin.compose") }
+
+val requestedRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+val signingPath = System.getenv("KALAN_KEYSTORE_PATH")
+val signingStorePassword = System.getenv("KALAN_KEYSTORE_PASSWORD")
+val signingAlias = System.getenv("KALAN_KEY_ALIAS")
+val signingKeyPassword = System.getenv("KALAN_KEY_PASSWORD")
+if (requestedRelease) {
+    require(!signingPath.isNullOrBlank() && file(signingPath).isFile) {
+        "Release build requires KALAN_KEYSTORE_PATH pointing to an existing keystore file."
+    }
+    require(!signingStorePassword.isNullOrBlank() && !signingAlias.isNullOrBlank() && !signingKeyPassword.isNullOrBlank()) {
+        "Release build requires KALAN_KEYSTORE_PASSWORD, KALAN_KEY_ALIAS and KALAN_KEY_PASSWORD."
+    }
+}
+
+android {
+    namespace = "app.kalan"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
+    defaultConfig {
+        applicationId = "app.kalan"; minSdk = 24; targetSdk = 36
+        versionCode = (System.getenv("KALAN_VERSION_CODE") ?: "1").toInt()
+        versionName = System.getenv("KALAN_VERSION_NAME") ?: "1.0"
+        ndk { abiFilters.add("arm64-v8a") }
+    }
+    signingConfigs {
+        create("release") {
+            val ks = signingPath
+            if (!ks.isNullOrBlank()) {
+                storeFile = file(ks)
+                storePassword = signingStorePassword
+                keyAlias = signingAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (!signingPath.isNullOrBlank()) signingConfig = signingConfigs.getByName("release")
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
+    }
+    buildFeatures { compose = true }
+}
+dependencies {
+    implementation("com.wireguard.android:tunnel:1.0.20230706")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+    implementation(fileTree("libs") { include("*.aar") })
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.3")
+    implementation("androidx.core:core-ktx:1.13.1")
+}
+
+// Kotlin compiler target (migrated from deprecated android.kotlinOptions).
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget("17"))
+    }
+}
+
+===== GRADLE.PROPERTIES =====
+org.gradle.jvmargs=-Xmx2g
+android.useAndroidX=true
+android.aapt2FromMavenOverride=/data/data/com.itsaky.androidide/files/home/android-sdk/build-tools/36.0.0/aapt2
+
+===== GRADLE WRAPPER =====
+distributionBase=GRADLE_USER_HOME
+distributionPath=wrapper/dists
+distributionUrl=https\://services.gradle.org/distributions/gradle-9.6.1-bin.zip
+distributionSha256Sum=9c0f7faeeb306cb14e4279a3e084ca6b596894089a0638e68a07c945a32c9e14
+networkTimeout=30000
+validateDistributionUrl=true
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+
+===== ANDROID MANIFEST =====
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+
+    <!-- lets the split-tunnel screen list launcher apps without the broad QUERY_ALL_PACKAGES permission -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application android:label="SAEED VPN" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:supportsRtl="true" android:allowBackup="false" android:usesCleartextTraffic="false" android:theme="@style/Theme.Kalan">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- open vless:// vmess:// trojan:// ss:// hysteria2:// links from browsers and messengers -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="vless" />
+                <data android:scheme="vmess" />
+                <data android:scheme="trojan" />
+                <data android:scheme="ss" />
+                <data android:scheme="hysteria2" />
+                <data android:scheme="hy2" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".KalanVpnService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
+        </service>
+
+        <service
+            android:name=".KalanTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile"
+            android:label="SAEED VPN"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- shares the signed pool file (cache/shared) with messengers -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>
+
+===== GRADLE VERSION =====
+bash: ./gradlew: Permission denied
+
+===== GRADLE PROJECTS =====
+bash: ./gradlew: Permission denied
+
+===== DEBUG BUILD =====
+bash: ./gradlew: Permission denied
+
+===== REPORT FINISHED =====

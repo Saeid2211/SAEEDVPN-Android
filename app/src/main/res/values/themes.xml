@@ -1,0 +1,12 @@
+<resources>
+    <style name="Theme.Kalan" parent="android:Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">#070706</item>
+        <item name="android:statusBarColor">#070706</item>
+        <item name="android:navigationBarColor">#070706</item>
+        <item name="android:colorAccent">#E8C477</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

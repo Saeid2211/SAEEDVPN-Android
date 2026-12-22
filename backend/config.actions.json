@@ -1,0 +1,21 @@
+{
+  "data_dir": "data",
+  "public_dir": "public",
+  "singbox": "sing-box",
+  "curl": "curl",
+  "batch_size": 50,
+  "parallel": 20,
+  "max_candidates": 500,
+  "pool_size": 30,
+  "pool_valid_hours": 6,
+  "max_pool_age_hours": 2,
+  "min_publish_checks": 20,
+  "min_pool_servers": 20,
+  "trusted_proxies": [
+    "127.0.0.1",
+    "::1"
+  ],
+  "min_score": 50,
+  "vantage": "github",
+  "peers": []
+}

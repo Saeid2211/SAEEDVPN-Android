@@ -1,0 +1,675 @@
+package app.kalan
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.IpPrefix
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.system.OsConstants
+import androidx.core.app.NotificationCompat
+import io.nekohasekai.libbox.CommandClient
+import io.nekohasekai.libbox.CommandClientHandler
+import io.nekohasekai.libbox.CommandClientOptions
+import io.nekohasekai.libbox.CommandServer
+import io.nekohasekai.libbox.LogIterator
+import io.nekohasekai.libbox.OutboundGroupIterator
+import io.nekohasekai.libbox.StatusMessage
+import io.nekohasekai.libbox.ConnectionEvents
+import io.nekohasekai.libbox.CommandServerHandler
+import io.nekohasekai.libbox.ConnectionOwner
+import io.nekohasekai.libbox.ExchangeContext
+import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.LocalDNSTransport
+import io.nekohasekai.libbox.NetworkInterface
+import io.nekohasekai.libbox.NetworkInterfaceIterator
+import io.nekohasekai.libbox.OverrideOptions
+import io.nekohasekai.libbox.PlatformInterface
+import io.nekohasekai.libbox.SetupOptions
+import io.nekohasekai.libbox.StringIterator
+import io.nekohasekai.libbox.SystemProxyStatus
+import io.nekohasekai.libbox.TunOptions
+import io.nekohasekai.libbox.WIFIState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.NetworkInterface as JNetworkInterface
+
+fun fmtRate(b: Long): String = when {
+    b < 1024 -> "$b B/s"
+    b < 1024 * 1024 -> "%.1f KB/s".format(b / 1024.0)
+    else -> "%.2f MB/s".format(b / 1048576.0)
+}
+
+/** Shared state between the VPN service and the UI. */
+object Engine {
+    /** Servers in tag order s0..sN of the running urltest group (set by the ViewModel before start). */
+    @Volatile var group: List<Server> = emptyList()
+    val up = MutableStateFlow(0L)        // bytes/s
+    val down = MutableStateFlow(0L)      // bytes/s
+    val delays = MutableStateFlow<Map<String, Int>>(emptyMap())   // server.id -> real urltest delay (ms)
+    val active = MutableStateFlow<String?>(null)                  // server.id currently selected by urltest
+    val status = MutableStateFlow(Status.Disconnected)
+    val error = MutableStateFlow<String?>(null)
+    val since = MutableStateFlow(0L)
+    @Volatile var startedAt: Long = 0L   // when the current connect/reload began (for "tests have settled" logic)
+    val upTotal = MutableStateFlow(0L)    // bytes sent / received in the current session (shown in stats)
+    val downTotal = MutableStateFlow(0L)
+    @Volatile var alwaysOn: Boolean? = null     // system "Always-on VPN" / "Block connections without VPN" (kill switch), when known
+    @Volatile var lockdown: Boolean? = null
+    @Volatile var mainSel: String? = null
+    val event = MutableStateFlow<String?>(null)    // short human-readable notice ("switched to a backup server")
+    val alive = MutableStateFlow(-1)     // how many outbounds of the urltest group currently answer (-1 = unknown)
+    @Volatile var wireGuardSession = false         // true while WireGuard is connecting or active
+}
+
+/** Stable WireGuard tunnel identity shared by the ViewModel and Quick Settings tile. */
+class KTunnel : com.wireguard.android.backend.Tunnel {
+    override fun getName() = "kalan" // keep the existing tunnel key for upgrade compatibility
+    override fun onStateChange(newState: com.wireguard.android.backend.Tunnel.State) {
+        if (newState == com.wireguard.android.backend.Tunnel.State.DOWN) {
+            Engine.wireGuardSession = false
+            Engine.status.value = Status.Disconnected
+            Engine.since.value = 0L
+        }
+    }
+}
+
+class StringArray(items: List<String>) : StringIterator {
+    private val iter = items.iterator()
+    private val n = items.size
+    override fun len(): Int = n
+    override fun hasNext(): Boolean = iter.hasNext()
+    override fun next(): String = iter.next()
+}
+
+class InterfaceArray(items: List<NetworkInterface>) : NetworkInterfaceIterator {
+    private val iter = items.iterator()
+    override fun next(): NetworkInterface = iter.next()
+    override fun hasNext(): Boolean = iter.hasNext()
+}
+
+/** Resolves names through the underlying (non-VPN) network so DNS never loops into our own tunnel. */
+class LocalResolver(private val net: () -> Network?) : LocalDNSTransport {
+    override fun raw(): Boolean = false
+    override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
+        try {
+            val n = net()
+            val all = if (n != null) n.getAllByName(domain) else InetAddress.getAllByName(domain)
+            val list = all.filter { when (network) { "ip4" -> it is Inet4Address; "ip6" -> it is Inet6Address; else -> true } }
+            if (list.isEmpty()) ctx.errorCode(3) else ctx.success(list.mapNotNull { it.hostAddress }.joinToString("\n"))
+        } catch (e: Exception) { ctx.errorCode(3) }
+    }
+    override fun exchange(ctx: ExchangeContext, message: ByteArray) { ctx.errorCode(2) }
+}
+
+class KalanVpnService : VpnService() {
+    companion object {
+        const val ACTION_START = "app.kalan.START"
+        const val ACTION_STOP = "app.kalan.STOP"
+        const val EXTRA_CONFIG = "config"
+        private var setupDone = false
+    }
+
+    private val exec = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } }
+    private var server: CommandServer? = null
+    private var client: CommandClient? = null
+    private var tun: ParcelFileDescriptor? = null
+    private var monitorCb: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var underlying: Network? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {   // the system restarted us after killing the process: bring the tunnel back with the last session
+            val saved = if (server == null && Engine.status.value == Status.Disconnected) loadSession() else null
+            if (saved == null) { stopSelf(); return START_NOT_STICKY }
+            if (!goForeground()) { stopSelf(); return START_NOT_STICKY }
+            startEngine(saved)
+            return START_STICKY
+        }
+        val action = intent.action
+        val cfg = intent.getStringExtra(EXTRA_CONFIG)
+        if (action == ACTION_START && cfg != null) {
+            // The VPN service must be promoted before doing any setup or network work.
+            if (!goForeground()) { stopSelf(); return START_NOT_STICKY }
+            if (server == null && Engine.status.value == Status.Disconnected) { saveSession(cfg); startEngine(cfg) }
+            return START_STICKY
+        }
+        if (action == ACTION_STOP) { stopEngine(); return START_NOT_STICKY }
+        stopSelf()
+        return START_NOT_STICKY
+    }
+
+    private fun sessionFile() = java.io.File(filesDir, "last_session.json")
+
+    private fun saveSession(cfg: String) {
+        try {
+            val links = org.json.JSONArray()
+            Engine.group.forEach { links.put(it.raw) }
+            // Persist only candidate share links. A serialized sing-box config is never
+            // a trust anchor; loadSession() rebuilds it from the latest signed pool.
+            sessionFile().writeText(org.json.JSONObject().put("version", 1).put("links", links).toString())
+        } catch (_: Throwable) {}
+    }
+
+    private fun loadSession(): String? {
+        return try {
+            val o = org.json.JSONObject(sessionFile().readText())
+            val ls = o.getJSONArray("links")
+            val saved = (0 until ls.length()).mapNotNull { LinkParser.parse("POOL", ls.getString(it)) }
+            if (saved.isEmpty()) null
+            else {
+                // A saved session is not a trust anchor. Resume only if its candidates still occur in
+                // the latest signed, unexpired pool; manual/raw-list sessions never auto-resume.
+                val trusted = BackendClient.loadVerifiedCachedPool(this)?.take(12)?.map { it.first }
+                if (trusted.isNullOrEmpty()) null
+                else {
+                    val allowedIds = trusted.map { it.id }.toSet()
+                    val resumed = saved.filter { it.id in allowedIds }
+                    if (resumed.isEmpty()) null
+                    else {
+                        val built = SingBoxConfig.build(resumed, null, SplitTunnel.load(this))
+                        Engine.group = built.used
+                        built.json
+                    }
+                }
+            }
+        } catch (_: Throwable) { null }
+    }
+
+    @Volatile private var lastSwitch = 0L
+
+    private fun event(msg: String) {
+        Engine.event.value = msg
+        Thread {
+            try { Thread.sleep(12_000) } catch (_: InterruptedException) {}
+            if (Engine.event.value == msg) Engine.event.value = null
+        }.start()
+    }
+
+    private fun switchMain(tag: String, msg: String) {
+        Thread { try { client?.selectOutbound("main", tag); event(msg) } catch (_: Throwable) {} }.start()
+    }
+
+    /** Verify actual HTTPS traffic through the newly-created TUN, using independent providers. */
+    private fun probeTunnel(): Boolean = TunnelVerifier.check()
+
+    /** Do not report Connected until a real request has crossed the tunnel successfully. */
+    private fun awaitInitialTunnel(): Boolean {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 25_000L
+        var attempt = 0
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            if (probeTunnel()) return true
+            attempt++
+            try {
+                if (Engine.group.size > 1 && attempt == 1) client?.urlTest("auto")
+                if (Engine.group.size > 6 && attempt == 3) client?.urlTest("standby")
+            } catch (_: Throwable) {}
+            try { Thread.sleep(1800) } catch (_: InterruptedException) { return false }
+        }
+        return false
+    }
+
+    /**
+     * Fast watchdog: every 8 s one tiny request THROUGH the tunnel. Two misses -> force a re-test of the hot set (sing-box then
+     * switches to the best live server); four misses -> move to the standby set. Skipped while the phone itself is offline.
+     */
+    private fun startFast() {
+        val my = gen
+        Thread {
+            var fails = 0
+            while (my == gen && Engine.status.value != Status.Disconnected) {
+                try { Thread.sleep(8_000) } catch (_: InterruptedException) { return@Thread }
+                if (my != gen || Engine.status.value != Status.Connected) continue
+                if (System.currentTimeMillis() - Engine.startedAt < 20_000) continue
+                if (PoolRepo.underlying(applicationContext) == null) { fails = 0; continue }
+                if (probeTunnel()) { fails = 0; continue }
+                fails++
+                try {
+                    if (fails == 2) client?.urlTest("auto")
+                    if (fails == 4) {
+                        if (Engine.mainSel == "auto") switchMain("standby", "اتصال پاسخ نمی‌دهد؛ تلاش با سرورهای پشتیبان")
+                        client?.urlTest("standby")
+                    }
+                } catch (_: Throwable) {}
+            }
+        }.start()
+    }
+
+    override fun onRevoke() { stopEngine() }
+    override fun onDestroy() {
+        gen++
+        try { client?.disconnect() } catch (_: Throwable) {}
+        try { server?.closeService() } catch (_: Throwable) {}
+        try { server?.close() } catch (_: Throwable) {}
+        server = null; client = null
+        try { tun?.close() } catch (_: Throwable) {}
+        for (p in oldTuns) { try { p.close() } catch (_: Throwable) {} }
+        if (!Engine.wireGuardSession) Engine.status.value = Status.Disconnected
+        exec.shutdown()
+        super.onDestroy()
+    }
+
+    private var lastNotif = 0L
+
+    private fun buildNotif(text: String) = NotificationCompat.Builder(this, "vpn").setSmallIcon(android.R.drawable.ic_lock_lock)
+        .setContentTitle("SAEED VPN").setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
+        .setOnlyAlertOnce(true).setOngoing(true).build()
+
+    private fun goForeground(): Boolean = try {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(
+            NotificationChannel("vpn", "SAEED VPN", NotificationManager.IMPORTANCE_LOW)
+        )
+        val n = buildNotif("در حال اتصال…")
+        if (Build.VERSION.SDK_INT >= 34) {
+            // A live VPN app is eligible for the systemExempted FGS type on Android 14+.
+            startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } else {
+            startForeground(2, n)
+        }
+        true
+    } catch (e: Exception) {
+        Engine.error.value = "شروع سرویس پس‌زمینه ناموفق بود: ${e.message ?: e.javaClass.simpleName}"
+        false
+    }
+
+    private fun updateNotif() {
+        val now = System.currentTimeMillis()
+        if (now - lastNotif < 1500) return
+        lastNotif = now
+        val name = Engine.group.firstOrNull { it.id == Engine.active.value }?.name
+        val text = "↓ " + fmtRate(Engine.down.value) + "   ↑ " + fmtRate(Engine.up.value) + (if (name != null) "\n$name" else "")
+        try { getSystemService(NotificationManager::class.java).notify(2, buildNotif(text)) } catch (_: Throwable) {}
+    }
+
+    private fun startEngine(cfg: String) {
+        Engine.error.value = null
+        Engine.startedAt = System.currentTimeMillis()
+        Engine.upTotal.value = 0; Engine.downTotal.value = 0
+        Engine.status.value = Status.Connecting
+        exec.execute {
+            try {
+                if (!setupDone) {
+                    val o = SetupOptions()
+                    o.basePath = filesDir.path
+                    o.workingPath = (getExternalFilesDir(null) ?: filesDir).path
+                    o.tempPath = cacheDir.path
+                    o.logMaxLines = 2000
+                    o.fixAndroidStack = Build.VERSION.SDK_INT in 31..33
+                    Libbox.setup(o)
+                    setupDone = true
+                }
+                val okCfg = checkAndPrune(cfg)
+                val srv = CommandServer(CmdHandler(), Platform())
+                server = srv
+                srv.start()
+                val ov = OverrideOptions()
+                ov.includePackage = StringArray(emptyList())
+                ov.excludePackage = StringArray(emptyList())
+                srv.startOrReloadService(okCfg, ov)
+                val opt = CommandClientOptions()
+                opt.addCommand(Libbox.CommandStatus)
+                opt.addCommand(Libbox.CommandGroup)
+                opt.setStatusInterval(1_000_000_000L)
+                val c = CommandClient(StatsHandler(), opt)
+                c.connect()
+                client = c
+                if (Engine.group.size > 1) {
+                    try { Thread.sleep(1200); c.urlTest("auto") } catch (_: Throwable) {}
+                }
+                if (!awaitInitialTunnel()) {
+                    throw IllegalStateException("تونل ساخته شد، اما عبور واقعی HTTPS تأیید نشد؛ سرورها یا مسیر اینترنت پاسخ نمی‌دهند")
+                }
+                Engine.since.value = System.currentTimeMillis()
+                if (Build.VERSION.SDK_INT >= 29) { Engine.alwaysOn = isAlwaysOn; Engine.lockdown = isLockdownEnabled }
+                Engine.status.value = Status.Connected
+                startHealth()
+                startFast()
+            } catch (e: Throwable) {
+                Engine.error.value = "اتصال ناموفق: ${e.message}"
+                stopEngine()
+            }
+        }
+    }
+
+    /** The core rejects the whole config if ONE outbound is invalid (common with junk public links): drop it and retry. */
+    private fun checkAndPrune(cfg: String): String {
+        var cur = cfg
+        val originalGroup = Engine.group
+        repeat(16) {
+            try {
+                Libbox.checkConfig(cur)
+                // Keep the original tag index map: pruning removes an outbound but does NOT renumber
+                // surviving sN tags. StatsHandler resolves sN against this original list.
+                Engine.group = originalGroup
+                return cur
+            } catch (e: Exception) {
+                val msg = e.message ?: "unknown"
+                val m = Regex("outbounds?\\[([^\\]]+)\\]").find(msg)
+                    ?: throw Exception("کانفیگ نامعتبر: $msg")
+                val token = m.groupValues[1]
+                val tag = if (token.startsWith("s")) token else {
+                    val index = token.toIntOrNull() ?: throw Exception("کانفیگ نامعتبر: $msg")
+                    org.json.JSONObject(cur).getJSONArray("outbounds").optJSONObject(index)?.optString("tag")
+                        .orEmpty().takeIf { it.isNotBlank() } ?: throw Exception("کانفیگ نامعتبر: $msg")
+                }
+                if (!tag.matches(Regex("s\\d+"))) throw Exception("هسته بخش غیرسروری کانفیگ را رد کرد: $tag؛ $msg")
+                cur = dropOutbound(cur, tag) ?: throw Exception("کانفیگ نامعتبر: $msg")
+            }
+        }
+        throw Exception("بیش از حد سرور نامعتبر در فهرست بود")
+    }
+
+    private fun dropOutbound(cfg: String, tag: String): String? {
+        val root = org.json.JSONObject(cfg)
+        val obs = root.getJSONArray("outbounds")
+        val keep = org.json.JSONArray()
+        var removed = false
+        for (i in 0 until obs.length()) {
+            val o = obs.getJSONObject(i)
+            if (o.optString("tag") == tag) { removed = true; continue }
+            val type = o.optString("type")
+            if (type == "urltest" || type == "selector") {
+                val arr = o.getJSONArray("outbounds")
+                val na = org.json.JSONArray()
+                for (k in 0 until arr.length()) if (arr.getString(k) != tag) na.put(arr.getString(k))
+                o.put("outbounds", na)
+                if (type == "selector" && o.optString("default") == tag) o.put("default", na.optString(0))
+            }
+            keep.put(o)
+        }
+        if (!removed) return null
+        // a urltest group left without members is invalid: drop it and every reference to it
+        val empty = mutableSetOf<String>()
+        val finalList = org.json.JSONArray()
+        for (i in 0 until keep.length()) {
+            val o = keep.getJSONObject(i)
+            if (o.optString("type") == "urltest" && o.getJSONArray("outbounds").length() == 0) empty.add(o.optString("tag")) else finalList.put(o)
+        }
+        if (empty.isNotEmpty()) for (i in 0 until finalList.length()) {
+            val o = finalList.getJSONObject(i)
+            if (o.optString("type") == "selector") {
+                val arr = o.getJSONArray("outbounds"); val na = org.json.JSONArray()
+                for (k in 0 until arr.length()) if (arr.getString(k) !in empty) na.put(arr.getString(k))
+                o.put("outbounds", na)
+                if (o.optString("default") in empty) o.put("default", na.optString(0))
+            }
+        }
+        root.put("outbounds", finalList)
+        return root.toString()
+    }
+
+    private fun stopEngine() {
+        try { exec.execute {
+            gen++
+            try { sessionFile().delete() } catch (_: Throwable) {}
+            if (Engine.status.value == Status.Connected && Engine.since.value > 0) {
+                try { Stats.record(applicationContext, Session(Engine.since.value, System.currentTimeMillis() - Engine.since.value, Engine.upTotal.value, Engine.downTotal.value)) } catch (_: Throwable) {}
+            }
+            try { client?.disconnect() } catch (_: Throwable) {}
+            client = null
+            Engine.up.value = 0; Engine.down.value = 0; Engine.active.value = null
+            try { server?.closeService() } catch (_: Throwable) {}
+            try { server?.close() } catch (_: Throwable) {}
+            server = null
+            try { tun?.close() } catch (_: Throwable) {}
+            tun = null
+            for (p in oldTuns) { try { p.close() } catch (_: Throwable) {} }
+            oldTuns.clear()
+            if (!Engine.wireGuardSession) Engine.status.value = Status.Disconnected
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        } } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
+
+    private var gen = 0
+    private val oldTuns = mutableListOf<ParcelFileDescriptor>()
+
+    private fun overrideOpts(): OverrideOptions {
+        val ov = OverrideOptions()
+        ov.includePackage = StringArray(emptyList())
+        ov.excludePackage = StringArray(emptyList())
+        return ov
+    }
+
+    /**
+     * Background watchdog while connected: every minute checks how many servers really answer.
+     * If fewer than 2 do, it fetches a fresh pool and hot-reloads the config. Every 30 min it also refreshes the cache.
+     */
+    private fun startHealth() {
+        val my = ++gen
+        Thread {
+            var lastReload = 0L
+            var lastRefresh = System.currentTimeMillis()
+            while (my == gen && Engine.status.value != Status.Disconnected) {
+                try { Thread.sleep(60_000) } catch (_: InterruptedException) { return@Thread }
+                if (my != gen || Engine.status.value != Status.Connected) continue
+                val now = System.currentTimeMillis()
+                val settled = now - Engine.startedAt > 90_000
+                val alive = Engine.alive.value
+                if (settled && alive in 0..1 && now - lastReload > 5 * 60_000) {
+                    lastReload = now
+                    reloadWithFreshPool()
+                } else if (now - lastRefresh > 30 * 60_000) {
+                    lastRefresh = now
+                    try { val fresh = runBlocking { PoolRepo.refresh(applicationContext, underlying ?: PoolRepo.underlying(applicationContext)) }; if (fresh.isNotEmpty()) PoolRepo.saveCache(applicationContext, fresh) } catch (_: Throwable) {}
+                }
+            }
+        }.start()
+    }
+
+    private fun reloadWithFreshPool() {
+        try {
+            val fresh = runBlocking { PoolRepo.refresh(applicationContext, underlying ?: PoolRepo.underlying(applicationContext)) }.take(12)
+            if (fresh.isEmpty()) return
+            PoolRepo.saveCache(applicationContext, fresh)
+            val built = SingBoxConfig.build(fresh.map { it.first }, null, SplitTunnel.load(applicationContext))
+            Engine.group = built.used
+            Engine.alive.value = -1
+            saveSession(built.json)
+            Engine.startedAt = System.currentTimeMillis()
+            server?.startOrReloadService(checkAndPrune(built.json), overrideOpts())
+            Thread { try { Thread.sleep(3000); client?.urlTest("auto"); Thread.sleep(9000); client?.urlTest("auto") } catch (_: Throwable) {} }.start()
+        } catch (_: Throwable) {}
+    }
+
+    /** Live speed (bytes/s) and real in-tunnel latency of every outbound in the urltest group. */
+    private inner class StatsHandler : CommandClientHandler {
+        override fun clearLogs() {}
+        override fun connected() {}
+        override fun disconnected(message: String) {}
+        override fun initializeClashMode(modeList: StringIterator, currentMode: String) {}
+        override fun setDefaultLogLevel(level: Int) {}
+        override fun updateClashMode(newMode: String) {}
+        override fun writeConnectionEvents(events: ConnectionEvents) {}
+        override fun writeLogs(messageList: LogIterator) {}
+        override fun writeStatus(message: StatusMessage) {
+            Engine.up.value = message.getUplink()
+            Engine.down.value = message.getDownlink()
+            Engine.upTotal.value = message.getUplinkTotal()
+            Engine.downTotal.value = message.getDownlinkTotal()
+            updateNotif()
+        }
+        override fun writeGroups(message: OutboundGroupIterator) {
+            val grp = Engine.group
+            val map = HashMap<String, Int>()
+            var autoSel: String? = null
+            var coldSel: String? = null
+            var mainSel: String? = null
+            var hotAlive = 0
+            var coldAlive = 0
+            while (message.hasNext()) {
+                val g = message.next()
+                val tag = g.getTag()
+                if (tag == "main") mainSel = g.getSelected()
+                if (tag == "auto" || tag == "standby") {
+                    if (tag == "auto") autoSel = g.getSelected() else coldSel = g.getSelected()
+                    val items = g.getItems()
+                    while (items.hasNext()) {
+                        val item = items.next()
+                        val idx = item.getTag().removePrefix("s").toIntOrNull() ?: continue
+                        val srv = grp.getOrNull(idx) ?: continue
+                        val d = item.getURLTestDelay()
+                        if (d > 0) { map[srv.id] = d; if (tag == "auto") hotAlive++ else coldAlive++ }
+                    }
+                }
+            }
+            val activeTag = when (mainSel) { null, "auto" -> autoSel; "standby" -> coldSel; else -> mainSel }
+            val si = activeTag?.removePrefix("s")?.toIntOrNull()
+            Engine.active.value = if (si != null) grp.getOrNull(si)?.id else null
+            Engine.mainSel = mainSel
+            if (map.isNotEmpty()) Engine.delays.value = map
+            if (autoSel != null) Engine.alive.value = hotAlive + coldAlive
+            // Whole hot set dead but standby alive -> switch now; hot set healthy again -> come back.
+            val now = System.currentTimeMillis()
+            if (autoSel != null && now - Engine.startedAt > 20_000 && now - lastSwitch > 15_000) {
+                if (mainSel == "auto" && hotAlive == 0 && coldAlive > 0) {
+                    lastSwitch = now
+                    switchMain("standby", "سرورهای اصلی قطع شدند؛ به سرور پشتیبان رفت")
+                } else if (mainSel == "standby" && hotAlive >= 1) {
+                    lastSwitch = now
+                    switchMain("auto", "سرورهای اصلی برگشتند")
+                }
+            }
+        }
+    }
+
+    private inner class CmdHandler : CommandServerHandler {
+        override fun serviceStop() { stopEngine() }
+        override fun serviceReload() {}
+        override fun getSystemProxyStatus(): SystemProxyStatus {
+            val s = SystemProxyStatus()
+            s.available = false
+            s.enabled = false
+            return s
+        }
+        override fun setSystemProxyEnabled(enabled: Boolean) {}
+        override fun writeDebugMessage(message: String) {}
+    }
+
+    private inner class Platform : PlatformInterface {
+        override fun localDNSTransport(): LocalDNSTransport = LocalResolver { underlying }
+        override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
+        override fun autoDetectInterfaceControl(fd: Int) { this@KalanVpnService.protect(fd) }
+
+        override fun openTun(options: TunOptions): Int {
+            if (VpnService.prepare(this@KalanVpnService) != null) error("android: missing vpn permission")
+            val b = Builder().setSession("SAEED VPN").setMtu(options.getMTU())
+            val v4 = options.getInet4Address()
+            while (v4.hasNext()) { val a = v4.next(); b.addAddress(a.address(), a.prefix()) }
+            val v6 = options.getInet6Address()
+            while (v6.hasNext()) { val a = v6.next(); b.addAddress(a.address(), a.prefix()) }
+            if (options.getAutoRoute()) {
+                b.addDnsServer(options.getDNSServerAddress().value)
+                val r4 = options.getInet4RouteAddress()
+                if (r4.hasNext()) { while (r4.hasNext()) { val a = r4.next(); b.addRoute(a.address(), a.prefix()) } }
+                else if (options.getInet4Address().hasNext()) b.addRoute("0.0.0.0", 0)
+                val r6 = options.getInet6RouteAddress()
+                if (r6.hasNext()) { while (r6.hasNext()) { val a = r6.next(); b.addRoute(a.address(), a.prefix()) } }
+                else if (options.getInet6Address().hasNext()) b.addRoute("::", 0)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    val e4 = options.getInet4RouteExcludeAddress()
+                    while (e4.hasNext()) { val a = e4.next(); b.excludeRoute(IpPrefix(InetAddress.getByName(a.address()), a.prefix())) }
+                    val e6 = options.getInet6RouteExcludeAddress()
+                    while (e6.hasNext()) { val a = e6.next(); b.excludeRoute(IpPrefix(InetAddress.getByName(a.address()), a.prefix())) }
+                }
+                val inc = options.getIncludePackage()
+                while (inc.hasNext()) { try { b.addAllowedApplication(inc.next()) } catch (_: PackageManager.NameNotFoundException) {} }
+                val exc = options.getExcludePackage()
+                while (exc.hasNext()) { try { b.addDisallowedApplication(exc.next()) } catch (_: PackageManager.NameNotFoundException) {} }
+            }
+            // Preserve Android's default metering semantics. Marking the VPN unmetered here
+            // would bypass Data Saver / unmetered-network policies on cellular connections.
+            val pfd = b.establish() ?: error("android: the application is not prepared or is revoked")
+            tun?.let { oldTuns.add(it) }
+            tun = pfd
+            return pfd.fd
+        }
+
+        override fun useProcFS(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+        override fun findConnectionOwner(ipProtocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int): ConnectionOwner {
+            throw Exception("unsupported")
+        }
+
+        override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val req = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                private fun report(network: Network) {
+                    val name = cm.getLinkProperties(network)?.interfaceName ?: return
+                    val idx = JNetworkInterface.getByName(name)?.index ?: return
+                    underlying = network
+                    try { this@KalanVpnService.setUnderlyingNetworks(arrayOf(network)) } catch (_: Throwable) {}
+                    val metered = cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
+                    listener.updateDefaultInterface(name, idx, metered, false)
+                }
+                override fun onAvailable(network: Network) { report(network) }
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) { report(network) }
+                override fun onLost(network: Network) {
+                    if (underlying == network) { underlying = null; listener.updateDefaultInterface("", -1, false, false) }
+                }
+            }
+            monitorCb = cb
+            if (Build.VERSION.SDK_INT >= 31) cm.registerBestMatchingNetworkCallback(req, cb, android.os.Handler(android.os.Looper.getMainLooper()))
+            else cm.registerNetworkCallback(req, cb)
+        }
+
+        override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+            val cb = monitorCb ?: return
+            try { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) } catch (_: Throwable) {}
+            monitorCb = null
+        }
+
+        override fun getInterfaces(): NetworkInterfaceIterator {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val javaIfs = JNetworkInterface.getNetworkInterfaces()?.toList() ?: emptyList()
+            val out = mutableListOf<NetworkInterface>()
+            for (net in cm.allNetworks) {
+                val lp = cm.getLinkProperties(net) ?: continue
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                val name = lp.interfaceName ?: continue
+                val j = javaIfs.find { it.name == name } ?: continue
+                val bi = NetworkInterface()
+                bi.setName(name)
+                bi.setIndex(j.index)
+                try { bi.setMTU(j.mtu) } catch (_: Throwable) {}
+                bi.setDNSServer(StringArray(lp.dnsServers.mapNotNull { it.hostAddress }))
+                bi.setType(when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
+                    else -> Libbox.InterfaceTypeOther
+                })
+                bi.setAddresses(StringArray(j.interfaceAddresses.map { "${it.address.hostAddress?.substringBefore('%')}/${it.networkPrefixLength}" }))
+                var f = 0
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) f = OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                if (j.isLoopback) f = f or OsConstants.IFF_LOOPBACK
+                if (j.isPointToPoint) f = f or OsConstants.IFF_POINTOPOINT
+                if (j.supportsMulticast()) f = f or OsConstants.IFF_MULTICAST
+                bi.setFlags(f)
+                bi.setMetered(!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                out.add(bi)
+            }
+            return InterfaceArray(out)
+        }
+
+        override fun underNetworkExtension(): Boolean = false
+        override fun includeAllNetworks(): Boolean = false
+        override fun readWIFIState(): WIFIState? = null
+        override fun systemCertificates(): StringIterator = StringArray(emptyList())
+        override fun clearDNSCache() {}
+        override fun sendNotification(notification: io.nekohasekai.libbox.Notification) {}
+    }
+}

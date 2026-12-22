@@ -1,0 +1,22 @@
+{
+  "script_version": "1.0.0",
+  "created_at": "2026-12-19T16:36:20.185679",
+  "files": [
+    {
+      "path": "app/src/main/java/app/kalan/KalanVpnService.kt",
+      "sha256": "4f574700882d885459d42201580fd546bda1112e1b35512bb1bf4c106e4f4e70"
+    },
+    {
+      "path": "app/src/main/java/app/kalan/LinkParser.kt",
+      "sha256": "b2e22504fd4cd47cb6f685130ca20dbb61b3290d5461eda2286044146d07c978"
+    },
+    {
+      "path": "app/src/main/java/app/kalan/PoolRepo.kt",
+      "sha256": "336dc58034dc73c8a349db660019aca18d464429edda914117335a34457a26da"
+    },
+    {
+      "path": "app/src/main/java/app/kalan/VpnViewModel.kt",
+      "sha256": "fe740b1e9519c63a444f315ca631746c223b452a5d8db69436d2baab285a41c1"
+    }
+  ]
+}

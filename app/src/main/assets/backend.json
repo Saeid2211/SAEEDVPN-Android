@@ -1,0 +1,13 @@
+{
+  "backends": [
+    "https://saeid2211.github.io/KalanBackend",
+    "https://raw.githubusercontent.com/Saeid2211/KalanBackend/mirror",
+    "https://cdn.jsdelivr.net/gh/Saeid2211/KalanBackend@mirror"
+  ],
+  "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEU/wSBXVE+VlbRV8bCiai1hiAG1rb0Fl6+9aw4/WF/wGGboGePlVygEDoaoRBNoqjIXDiEpqEnVnPRRXIjfgmcw==",
+  "publicKeys": [
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEU/wSBXVE+VlbRV8bCiai1hiAG1rb0Fl6+9aw4/WF/wGGboGePlVygEDoaoRBNoqjIXDiEpqEnVnPRRXIjfgmcw=="
+  ],
+  "apiKey": "",
+  "sourceUrl": "https://github.com/Saeid2211/KalanBackend"
+}

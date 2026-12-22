@@ -1,0 +1,7 @@
+{
+  "backends": [
+    "https://REPLACE-OWNER.github.io/REPLACE-REPO"
+  ],
+  "publicKey": "",
+  "apiKey": ""
+}

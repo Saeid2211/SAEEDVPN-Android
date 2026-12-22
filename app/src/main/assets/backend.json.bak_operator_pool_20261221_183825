@@ -1,0 +1,11 @@
+{
+  "backends": [
+    "https://saeid2211.github.io/KalanBackend"
+  ],
+  "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEU/wSBXVE+VlbRV8bCiai1hiAG1rb0Fl6+9aw4/WF/wGGboGePlVygEDoaoRBNoqjIXDiEpqEnVnPRRXIjfgmcw==",
+  "publicKeys": [
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEU/wSBXVE+VlbRV8bCiai1hiAG1rb0Fl6+9aw4/WF/wGGboGePlVygEDoaoRBNoqjIXDiEpqEnVnPRRXIjfgmcw=="
+  ],
+  "apiKey": "",
+  "sourceUrl": "https://github.com/Saeid2211/KalanBackend"
+}

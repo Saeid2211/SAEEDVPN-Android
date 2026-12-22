@@ -1,0 +1,103 @@
+package app.kalan
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.telephony.TelephonyManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Operator-aware ranking WITHOUT any server-side data about the user: every phone probes the candidate servers from its
+ * OWN network (TCP connect + TLS handshake with the server's SNI, which is what most blockers act on) and remembers the
+ * result per network/operator. Result per server: >0 = reachable from here (ms), -1 = blocked/unreachable, 0 = not probeable.
+ */
+object NetProbe {
+    // The probe sends no secrets; it only checks that a handshake can complete, so certificates are not validated here.
+    private val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+        override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+        override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+    })
+
+    /** Operator/network fingerprint without extra permissions: MCC+MNC on mobile data, hashed DNS servers on Wi-Fi. */
+    fun networkKey(ctx: Context): String = try {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val n = PoolRepo.underlying(ctx)
+        if (n == null) "none"
+        else if (cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+            "cell:" + ctx.getSystemService(TelephonyManager::class.java)?.networkOperator.orEmpty()
+        } else {
+            "net:" + Integer.toHexString((cm.getLinkProperties(n)?.dnsServers?.joinToString { it.hostAddress ?: "" } ?: "").hashCode())
+        }
+    } catch (_: Exception) { "unknown" }
+
+    private fun isReality(s: Server): Boolean = try {
+        Uri.parse(s.raw).getQueryParameter("security")?.equals("reality", ignoreCase = true) == true
+    } catch (_: Exception) { s.raw.contains("security=reality", ignoreCase = true) }
+
+    private fun tlsName(s: Server): String? {
+        if (s.protocol == "Hysteria2" || s.protocol == "WireGuard" || isReality(s)) return null
+        val tls = s.protocol == "Trojan" || s.raw.contains("security=tls", ignoreCase = true)
+        if (!tls) return null
+        return try { Uri.parse(s.raw).getQueryParameter("sni") ?: Uri.parse(s.raw).getQueryParameter("peer") } catch (_: Exception) { null } ?: s.host
+    }
+
+    private fun probeOne(s: Server, net: Network?, timeoutMs: Int = 2500): Int {
+        if (s.protocol == "Hysteria2" || s.protocol == "WireGuard" || isReality(s)) return 0
+        // Reality uses a protocol-specific TLS handshake; a plain SSLSocket handshake would
+        // falsely classify healthy Reality endpoints as blocked. Leave it unmeasured locally.
+        return try {
+            val addr = if (net != null) net.getByName(s.host) else InetAddress.getByName(s.host)
+            val t0 = System.nanoTime()
+            val sock = Socket()
+            try {
+                net?.bindSocket(sock)
+                sock.connect(InetSocketAddress(addr, s.port), timeoutMs)
+                sock.soTimeout = timeoutMs
+                val sni = tlsName(s)
+                if (sni != null) {
+                    val sc = SSLContext.getInstance("TLS")
+                    sc.init(null, trustAll, SecureRandom())
+                    (sc.socketFactory.createSocket(sock, sni, s.port, true) as SSLSocket).startHandshake()
+                }
+                maxOf(1, ((System.nanoTime() - t0) / 1_000_000).toInt())
+            } finally { try { sock.close() } catch (_: Exception) {} }
+        } catch (_: Exception) { -1 }
+    }
+
+    suspend fun probe(servers: List<Server>, net: Network?): Map<String, Int> = withContext(Dispatchers.IO) {
+        val sem = Semaphore(16)
+        coroutineScope { servers.map { s -> async { sem.withPermit { s.id to probeOne(s, net) } } }.awaitAll() }.toMap()
+    }
+
+    fun save(ctx: Context, key: String, res: Map<String, Int>) {
+        if (key == "none" || key == "unknown") return
+        val r = JSONObject()
+        res.forEach { (k, v) -> r.put(k, v) }
+        ctx.getSharedPreferences("kalan", 0).edit().putString("probe_$key", JSONObject().put("t", System.currentTimeMillis()).put("r", r).toString()).apply()
+    }
+
+    fun load(ctx: Context, key: String, maxAgeMs: Long = 20 * 60_000L): Map<String, Int>? = try {
+        val o = JSONObject(ctx.getSharedPreferences("kalan", 0).getString("probe_$key", null) ?: "")
+        if (System.currentTimeMillis() - o.getLong("t") > maxAgeMs) null
+        else { val r = o.getJSONObject("r"); r.keys().asSequence().associateWith { r.getInt(it) } }
+    } catch (_: Exception) { null }
+}

@@ -1,0 +1,33 @@
+# Gradle / Android build output
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE / operating system
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Backend runtime data and private signing material
+backend/data/
+*.pem
+*.key
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# Local logs
+*.log
