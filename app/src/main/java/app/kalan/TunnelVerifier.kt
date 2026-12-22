@@ -36,7 +36,7 @@ object TunnelVerifier {
                 connection.setRequestProperty("Connection", "close")
                 connection.setRequestProperty("User-Agent", "SaeedVPN/1.0")
                 val code = connection.responseCode
-                if (code in 200..499) {
+                if (code in 200..499 && code != 407) {
                     lastDetail = "$host: HTTPS OK ($code)"
                     val elapsed = ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L).toInt()
                     return Result(true, lastDetail, elapsed)

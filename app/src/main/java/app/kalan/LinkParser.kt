@@ -199,7 +199,7 @@ object SingBoxConfig {
                 .put("server", "1.1.1.1").put("server_port", 443)
                 .put("path", "/dns-query").put("tls", dnsTls).put("detour", fin))
             .put(JSONObject().put("type", "local").put("tag", "local")))
-            .put("final", "remote").put("strategy", "prefer_ipv4")
+            .put("final", "local").put("strategy", "prefer_ipv4")
         // IPv4 + IPv6 addresses on the tunnel: without the IPv6 one, IPv6 traffic would bypass the VPN (a classic leak).
         // DNS strategy is ipv4_only, so apps normally never even ask for IPv6 addresses.
         val tun = JSONObject().put("type", "tun").put("tag", "tun-in")
